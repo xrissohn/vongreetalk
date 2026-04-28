@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+.venv/
+venv/
+env/
+
+# Build outputs
+build/
+dist/
+installer_output/
+*.spec
+*.zip
+*.exe
+*.msi
+
+# Runtime logs/results
+logs/
+result_*.xlsx
+activity_*.log
+traceback_*.log
+
+# Local/user settings
+config.json
+license.dat
+machine_id.dat
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Installer/signing sensitive files
+*.pfx
+*.p12
+*.cer
+*.key
