@@ -7,7 +7,15 @@ from openpyxl import Workbook
 
 
 REQUIRED_COLUMNS = ["이름", "메시지"]
-OPTIONAL_COLUMNS = ["카카오톡대화명", "예약시간", "발송여부", "발송시간", "실패사유"]
+OPTIONAL_COLUMNS = [
+    "카카오톡대화명",
+    "이미지URL",
+    "영상URL",
+    "예약시간",
+    "발송여부",
+    "발송시간",
+    "실패사유",
+]
 COLUMN_ORDER = REQUIRED_COLUMNS + OPTIONAL_COLUMNS
 
 

@@ -1,7 +1,7 @@
-[Setup]
+﻿[Setup]
 AppId={{8DCA2F21-0EC6-4690-BA9E-4CBE5DD2D890}}
 AppName=본그릿톡
-AppVersion=1.0.0
+AppVersion=1.0.6
 AppPublisher=주식회사 본웨이브
 AppPublisherURL=https://vongreet.com
 DefaultDirName={autopf}\vongreetalk
@@ -9,7 +9,7 @@ DefaultGroupName=본그릿톡
 AllowNoIcons=yes
 LicenseFile=
 OutputDir=installer_output
-OutputBaseFilename=vongreetalk_setup
+OutputBaseFilename=vongreetalk_setup_1.0.6
 SetupIconFile=assets\app.ico
 Compression=lzma
 SolidCompression=yes
@@ -18,6 +18,9 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 UninstallDisplayIcon={app}\vongreetalk.exe
+CloseApplications=yes
+RestartApplications=no
+SetupMutex=vongreetalkSetupMutex
 
 [Languages]
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
@@ -37,3 +40,9 @@ Name: "{autodesktop}\본그릿톡"; Filename: "{app}\vongreetalk.exe"; Tasks: de
 
 [Run]
 Filename: "{app}\vongreetalk.exe"; Description: "본그릿톡 실행"; Flags: nowait postinstall skipifsilent
+
+
+
+
+
+

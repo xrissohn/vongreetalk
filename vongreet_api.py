@@ -11,8 +11,8 @@ from typing import Any
 
 import requests
 
+from app_version import APP_VERSION
 
-APP_VERSION = "1.0.0"
 LICENSE_API_URL = "https://dwvvyvziekwjxsvxfqid.supabase.co/functions/v1/validate-license"
 APPDATA_DIR = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
 MACHINE_ID_CACHE = APPDATA_DIR / "BongritTalk" / "machine_id.dat"

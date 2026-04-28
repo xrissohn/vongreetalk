@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import ctypes
+import io
+import os
 import random
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -13,6 +16,7 @@ from ctypes import wintypes
 
 import pandas as pd
 import pyperclip
+from PIL import Image
 from pywinauto import Desktop
 from pywinauto.controls.uiawrapper import UIAWrapper
 from pywinauto.findwindows import ElementNotFoundError
@@ -20,6 +24,7 @@ from pywinauto.keyboard import send_keys
 
 from config_manager import ConfigManager
 from excel_loader import is_blank_row, prepare_result_path, save_result_excel
+from image_downloader import ImageDownloadError, ImageDownloader
 from logger_util import LogBundle, LogManager
 
 
@@ -28,13 +33,30 @@ WM_CLOSE = 0x0010
 WM_PASTE = 0x0302
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
+CF_HDROP = 15
+CF_DIB = 8
 VK_BACK = 0x08
+VK_CONTROL = 0x11
 VK_RETURN = 0x0D
 VK_ESCAPE = 0x1B
 VK_SHIFT = 0x10
 SW_RESTORE = 9
 
 user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+user32.SetClipboardData.restype = wintypes.HANDLE
+user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+
+GHND = 0x0042
+GMEM_MOVEABLE = 0x0002
+GMEM_ZEROINIT = 0x0040
+DROPFILES_P_WIDE_OFFSET = 20
 
 EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
 
@@ -65,6 +87,8 @@ class KakaoTalkSender:
     def __init__(self, config_manager: ConfigManager) -> None:
         self.config_manager = config_manager
         self.log_manager: LogManager | None = None
+        cache_dir = Path(tempfile.gettempdir()) / "BongritTalk" / "image_cache"
+        self.image_downloader = ImageDownloader(cache_dir)
         self.pause_event = threading.Event()
         self.stop_event = threading.Event()
         self.pause_event.set()
@@ -152,6 +176,26 @@ class KakaoTalkSender:
             if not target:
                 target = str(row.get("이름", "")).strip()
             message = str(row.get("메시지", "")).strip()
+            image_url = self._get_first_text_value(
+                row,
+                [
+                    "이미지URL",
+                    "이미지 URL",
+                    "이미지 url",
+                    "이미지_url",
+                    "이미지링크",
+                    "이미지 링크",
+                    "ImageURL",
+                    "Image URL",
+                    "image url",
+                    "image_url",
+                    "imageUrl",
+                    "image",
+                ],
+            )
+            if not image_url:
+                image_url = self._find_image_url_by_header(row)
+            image_file_path = str(row.get("_이미지파일", "")).strip()
             stats.current_target = target or "(대화명 없음)"
             stats.current_row = excel_row_number
             on_progress(stats)
@@ -175,6 +219,15 @@ class KakaoTalkSender:
                     raise SenderError("검색할 이름 또는 카카오톡대화명이 비어 있습니다.")
                 if not message:
                     raise SenderError("메시지가 비어 있습니다.")
+                if image_url:
+                    log_manager.info(
+                        f"{excel_row_number}행 이미지URL 감지: {image_url[:200]} / "
+                        f"prepared_file={image_file_path or '(없음)'}"
+                    )
+                else:
+                    log_manager.info(
+                        f"{excel_row_number}행 이미지URL 없음 / 컬럼={', '.join(str(column) for column in row.index)}"
+                    )
 
                 if schedule_enabled and not test_one_only:
                     row_schedule_at = self._get_row_schedule_time(row)
@@ -212,7 +265,7 @@ class KakaoTalkSender:
                     if test_mode_action == "preview":
                         on_status(f"[테스트 미리보기] {target} 대상 카카오톡 동작을 확인합니다.")
                         log_manager.info(f"{excel_row_number}행 테스트 시작: Ctrl+F 검색 방식으로 {target} 탐색")
-                        self._preview_single_message(target, message)
+                        self._preview_single_message(target, self._build_preview_message(image_url, message))
                     else:
                         on_status(f"[테스트 로그 전용] {target} 대상은 실제 동작 없이 로그만 남깁니다.")
                         time.sleep(0.5)
@@ -220,11 +273,22 @@ class KakaoTalkSender:
                 else:
                     if test_one_only:
                         on_status(f"[테스트 1건 실제 전송] {target} 대화방을 찾아 메시지를 전송합니다.")
-                        log_manager.info(f"{excel_row_number}행 테스트 1건 실제 전송 시작: {target}")
+                        log_manager.info(
+                            f"{excel_row_number}행 테스트 1건 실제 전송 시작: {target}, "
+                            f"image_url={'yes' if image_url else 'no'}"
+                        )
                     else:
                         on_status(f"{target} 대화방을 찾아 메시지를 전송합니다.")
-                        log_manager.info(f"{excel_row_number}행 실제 발송 시작: {target}")
-                    self._send_single_message(target, message)
+                        log_manager.info(
+                            f"{excel_row_number}행 실제 발송 시작: {target}, "
+                            f"image_url={'yes' if image_url else 'no'}"
+                        )
+                    self._send_single_message(
+                        target,
+                        message,
+                        image_url=image_url,
+                        image_file_path=image_file_path,
+                    )
                     send_state = "테스트실전송" if test_one_only else "성공"
 
                 sent_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -252,7 +316,7 @@ class KakaoTalkSender:
                 log_manager.log_exception(error, f"{excel_row_number}행 처리 중 오류")
                 log_manager.log_failure_detail(
                     f"{excel_row_number}행 실패 상세",
-                    f"대상={target or '(대화명 없음)'}\n메시지={message[:200]}\n사유={reason}",
+                    f"대상={target or '(대화명 없음)'}\n이미지URL={image_url[:200]}\n이미지파일={image_file_path[:200]}\n메시지={message[:200]}\n사유={reason}",
                 )
 
             on_progress(stats)
@@ -278,11 +342,78 @@ class KakaoTalkSender:
         log_manager.info("작업 종료")
         return working, SendArtifacts(result_file_path=result_path, log_bundle=log_manager.bundle)
 
-    def _send_single_message(self, target: str, message: str) -> None:
+    def _send_single_message(
+        self,
+        target: str,
+        message: str,
+        image_url: str = "",
+        image_file_path: str = "",
+    ) -> None:
         hwnd_chat = self._open_chat_room(target)
         hwnd_richedit = self._find_chat_input_handle(hwnd_chat)
+        image_path: Path | None = None
+        if image_file_path:
+            candidate = Path(image_file_path)
+            if candidate.exists():
+                image_path = candidate
+            else:
+                self._log_debug(f"미리 준비된 이미지 파일을 찾지 못했습니다: {candidate}")
+
+        if image_url or image_path is not None:
+            try:
+                if image_path is None:
+                    image_path = self.image_downloader.get_image_file(image_url)
+                self._send_image_file_via_handle(hwnd_chat, hwnd_richedit, image_path)
+                self._log_debug(f"이미지 파일 선전송 완료: target={target}, path={image_path}")
+            except (ImageDownloadError, SenderError, OSError) as error:
+                self._log_debug(f"이미지 파일 전송 실패, URL 텍스트로 대체: target={target}, error={error}")
+                if image_url:
+                    self._send_message_via_handle(hwnd_chat, hwnd_richedit, image_url)
+                    self._log_debug(f"이미지 URL 선전송 완료: target={target}, length={len(image_url)}")
+            time.sleep(1.0)
+            hwnd_richedit = self._find_chat_input_handle(hwnd_chat)
         self._send_message_via_handle(hwnd_chat, hwnd_richedit, message)
         self._close_chat_room(hwnd_chat)
+
+    @staticmethod
+    def _get_first_text_value(row: pd.Series, columns: list[str]) -> str:
+        row_values = {str(key): value for key, value in row.items()}
+        for column in columns:
+            value = str(row_values.get(column, "")).strip()
+            if value:
+                return value
+        normalized_targets = {KakaoTalkSender._normalize_column_name(column) for column in columns}
+        for column, raw_value in row_values.items():
+            if KakaoTalkSender._normalize_column_name(column) in normalized_targets:
+                value = str(raw_value).strip()
+                if value:
+                    return value
+        return ""
+
+    @staticmethod
+    def _build_preview_message(image_url: str, message: str) -> str:
+        if image_url:
+            return f"{image_url}\n\n{message}"
+        return message
+
+    @staticmethod
+    def _normalize_column_name(column: str) -> str:
+        return "".join(char.lower() for char in str(column) if char.isalnum())
+
+    @staticmethod
+    def _find_image_url_by_header(row: pd.Series) -> str:
+        for column, raw_value in row.items():
+            value = str(raw_value).strip()
+            if not value.lower().startswith(("http://", "https://")):
+                continue
+            normalized = KakaoTalkSender._normalize_column_name(str(column))
+            is_image_column = (
+                ("이미지" in normalized or "image" in normalized or "img" in normalized)
+                and ("url" in normalized or "링크" in normalized or "link" in normalized)
+            )
+            if is_image_column:
+                return value
+        return ""
 
     def _preview_single_message(self, target: str, message: str) -> None:
         hwnd_chat = self._open_chat_room(target)
@@ -1298,3 +1429,115 @@ class KakaoTalkSender:
             self._post_enter(hwnd_chat)
             self._log_debug(f"메시지 전송 Enter 완료: hwnd_chat={hwnd_chat}")
             time.sleep(0.2)
+
+    def _send_image_file_via_handle(self, hwnd_chat: int, hwnd_input: int, image_path: Path) -> None:
+        if not image_path.exists():
+            raise SenderError(f"이미지 파일을 찾을 수 없습니다: {image_path}")
+
+        self._focus_chat_input_handle(hwnd_chat, hwnd_input)
+        try:
+            self._set_image_clipboard(image_path)
+            clipboard_mode = "image"
+        except Exception as image_error:
+            self._log_debug(f"이미지 클립보드 설정 실패, 파일 클립보드로 대체: {image_error}")
+            self._set_file_clipboard([image_path])
+            clipboard_mode = "file"
+
+        time.sleep(0.2)
+        self._paste_clipboard_into_chat(hwnd_chat, hwnd_input)
+        self._log_debug(
+            f"이미지 붙여넣기 시도 완료: hwnd_chat={hwnd_chat}, path={image_path}, mode={clipboard_mode}"
+        )
+        time.sleep(1.5)
+
+        if bool(self.config_manager.config["send_with_enter"]):
+            try:
+                send_keys("{ENTER}")
+            except Exception:
+                self._post_enter(hwnd_chat)
+            self._log_debug(f"이미지 파일 전송 Enter 시도 완료: hwnd_chat={hwnd_chat}")
+            time.sleep(1.0)
+
+    def _paste_clipboard_into_chat(self, hwnd_chat: int, hwnd_input: int) -> None:
+        user32.SetForegroundWindow(hwnd_chat)
+        user32.SetFocus(hwnd_input)
+        time.sleep(0.2)
+
+        try:
+            send_keys("^v")
+        except Exception:
+            user32.keybd_event(VK_CONTROL, 0, 0, 0)
+            user32.keybd_event(ord("V"), 0, 0, 0)
+            time.sleep(0.05)
+            user32.keybd_event(ord("V"), 0, 0x0002, 0)
+            user32.keybd_event(VK_CONTROL, 0, 0x0002, 0)
+
+    def _set_file_clipboard(self, paths: list[Path]) -> None:
+        file_list = [str(path.resolve()) for path in paths]
+        payload = ("\0".join(file_list) + "\0\0").encode("utf-16le")
+        total_size = DROPFILES_P_WIDE_OFFSET + len(payload)
+
+        handle = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_size)
+        if not handle:
+            raise SenderError("파일 클립보드 메모리 할당에 실패했습니다.")
+
+        locked = kernel32.GlobalLock(handle)
+        if not locked:
+            kernel32.GlobalFree(handle)
+            raise SenderError("파일 클립보드 메모리 잠금에 실패했습니다.")
+
+        try:
+            ctypes.memset(locked, 0, total_size)
+            ctypes.c_uint32.from_address(locked).value = DROPFILES_P_WIDE_OFFSET
+            ctypes.c_int32.from_address(locked + 16).value = 1
+            ctypes.memmove(locked + DROPFILES_P_WIDE_OFFSET, payload, len(payload))
+        finally:
+            kernel32.GlobalUnlock(handle)
+
+        if not user32.OpenClipboard(None):
+            kernel32.GlobalFree(handle)
+            raise SenderError("Windows 클립보드를 열지 못했습니다.")
+
+        try:
+            user32.EmptyClipboard()
+            if not user32.SetClipboardData(CF_HDROP, handle):
+                kernel32.GlobalFree(handle)
+                raise SenderError("파일 클립보드 설정에 실패했습니다.")
+            handle = None
+        finally:
+            user32.CloseClipboard()
+
+    def _set_image_clipboard(self, image_path: Path) -> None:
+        with Image.open(image_path) as image:
+            rgb_image = image.convert("RGB")
+            buffer = io.BytesIO()
+            rgb_image.save(buffer, "BMP")
+            # CF_DIB expects a BMP payload without the 14-byte BITMAPFILEHEADER.
+            dib_data = buffer.getvalue()[14:]
+
+        handle = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len(dib_data))
+        if not handle:
+            raise SenderError("이미지 클립보드 메모리 할당에 실패했습니다.")
+
+        locked = kernel32.GlobalLock(handle)
+        if not locked:
+            kernel32.GlobalFree(handle)
+            raise SenderError("이미지 클립보드 메모리 잠금에 실패했습니다.")
+
+        try:
+            ctypes.memmove(locked, dib_data, len(dib_data))
+        finally:
+            kernel32.GlobalUnlock(handle)
+
+        if not user32.OpenClipboard(None):
+            kernel32.GlobalFree(handle)
+            raise SenderError("Windows 클립보드를 열지 못했습니다.")
+
+        try:
+            user32.EmptyClipboard()
+            if not user32.SetClipboardData(CF_DIB, handle):
+                kernel32.GlobalFree(handle)
+                raise SenderError("이미지 클립보드 설정에 실패했습니다.")
+            handle = None
+        finally:
+            user32.CloseClipboard()

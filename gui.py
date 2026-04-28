@@ -30,8 +30,10 @@ from tkinter import (
 
 import pandas as pd
 
+from app_version import APP_VERSION
 from config_manager import ConfigManager
 from excel_loader import ExcelValidationError, build_preview_rows, load_excel
+from image_downloader import ImageDownloader
 from sender import KakaoTalkSender, SendArtifacts, SendStats
 
 
@@ -42,9 +44,11 @@ class KakaoSenderGUI:
         self.root = root
         self.config_manager = ConfigManager()
         self.sender = KakaoTalkSender(self.config_manager)
+        self.image_downloader = ImageDownloader(Path(os.environ.get("TEMP", ".")) / "BongritTalk" / "image_cache")
         self.dataframe = pd.DataFrame()
         self.file_path: Path | None = None
         self.worker_thread: threading.Thread | None = None
+        self.image_prepare_thread: threading.Thread | None = None
         self.last_artifacts: SendArtifacts | None = None
         self._schedule_refresh_job: str | None = None
 
@@ -184,7 +188,7 @@ class KakaoSenderGUI:
             text=(
                 "서비스명: 본그릿톡\n"
                 "회사명: 주식회사 본웨이브\n"
-                "버전: 1.0\n"
+                f"버전: {APP_VERSION}\n"
                 "문의: contact@vongreet.com"
             ),
             justify=LEFT,
@@ -368,6 +372,7 @@ class KakaoSenderGUI:
             self.file_var.set(str(self.file_path))
             self.status_var.set("파일을 불러왔습니다. 이름과 메시지만 있어도 됩니다.")
             self._apply_batch_schedule_to_dataframe(refresh=False)
+            self._prepare_image_files_async()
             self._populate_tree()
             self.total_var.set(str(len(self.dataframe)))
             self.success_var.set("0")
@@ -385,7 +390,7 @@ class KakaoSenderGUI:
             self.tree["columns"] = ()
             return
 
-        columns = list(self.dataframe.columns)
+        columns = [column for column in self.dataframe.columns if not str(column).startswith("_")]
         self.tree["columns"] = columns
 
         for column in columns:
@@ -394,11 +399,12 @@ class KakaoSenderGUI:
                 column,
                 width=self._preview_column_width(column),
                 minwidth=self._preview_column_min_width(column),
-                anchor="w" if column in {"메시지", "실패사유", "이메일"} else "center",
-                stretch=column == "메시지",
+                anchor="w" if column in {"메시지", "이미지URL", "영상URL", "실패사유", "이메일"} else "center",
+                stretch=column in {"메시지", "이미지URL", "영상URL"},
             )
 
-        for index, row in enumerate(build_preview_rows(self.dataframe, limit=len(self.dataframe))):
+        preview_dataframe = self.dataframe[columns]
+        for index, row in enumerate(build_preview_rows(preview_dataframe, limit=len(preview_dataframe))):
             self.tree.insert("", END, iid=str(index), values=row)
 
     def _preview_column_width(self, column: str) -> int:
@@ -406,6 +412,8 @@ class KakaoSenderGUI:
             "이름": 95,
             "메시지": 560,
             "카카오톡대화명": 140,
+            "이미지URL": 260,
+            "영상URL": 260,
             "예약시간": 150,
             "발송여부": 95,
             "발송시간": 155,
@@ -419,9 +427,97 @@ class KakaoSenderGUI:
     def _preview_column_min_width(self, column: str) -> int:
         if column == "메시지":
             return 360
-        if column in {"실패사유", "이메일"}:
+        if column in {"이미지URL", "영상URL", "실패사유", "이메일"}:
             return 160
         return 80
+
+    def _prepare_image_files_async(self) -> None:
+        if self.dataframe.empty:
+            return
+        if self.image_prepare_thread and self.image_prepare_thread.is_alive():
+            return
+
+        if "_이미지파일" not in self.dataframe.columns:
+            self.dataframe["_이미지파일"] = ""
+        if "이미지준비" not in self.dataframe.columns and self._has_image_url_rows():
+            self.dataframe["이미지준비"] = ""
+
+        self.status_var.set("이미지 URL을 미리 다운로드하는 중입니다...")
+        self.image_prepare_thread = threading.Thread(target=self._prepare_image_files_worker, daemon=True)
+        self.image_prepare_thread.start()
+
+    def _prepare_image_files_worker(self) -> None:
+        prepared = 0
+        failed = 0
+        total = 0
+
+        for index, row in self.dataframe.copy().iterrows():
+            image_url = self._get_image_url_from_row(row)
+            if not image_url:
+                continue
+
+            total += 1
+            try:
+                image_path = self.image_downloader.get_image_file(image_url)
+                self.dataframe.at[index, "_이미지파일"] = str(image_path)
+                self.dataframe.at[index, "이미지준비"] = "완료"
+                prepared += 1
+            except Exception as error:
+                self.dataframe.at[index, "_이미지파일"] = ""
+                self.dataframe.at[index, "이미지준비"] = f"실패: {error}"
+                failed += 1
+
+            self.root.after(0, self._populate_tree)
+            self.root.after(
+                0,
+                lambda prepared=prepared, failed=failed, total=total: self.status_var.set(
+                    f"이미지 준비 중: 완료 {prepared}건 / 실패 {failed}건 / 대상 {total}건"
+                ),
+            )
+
+        self.root.after(0, self._populate_tree)
+        if total:
+            self.root.after(
+                0,
+                lambda: self.status_var.set(f"이미지 준비 완료: 성공 {prepared}건, 실패 {failed}건"),
+            )
+        else:
+            self.root.after(0, lambda: self.status_var.set("파일을 불러왔습니다. 이미지URL 대상은 없습니다."))
+
+    def _has_image_url_rows(self) -> bool:
+        return any(self._get_image_url_from_row(row) for _, row in self.dataframe.iterrows())
+
+    @staticmethod
+    def _get_image_url_from_row(row: pd.Series) -> str:
+        candidate_columns = [
+            "이미지URL",
+            "이미지 URL",
+            "이미지 url",
+            "이미지_url",
+            "이미지링크",
+            "이미지 링크",
+            "ImageURL",
+            "Image URL",
+            "image_url",
+            "imageUrl",
+            "img_url",
+        ]
+        row_values = {str(key): value for key, value in row.items()}
+        for column in candidate_columns:
+            value = str(row_values.get(column, "")).strip()
+            if value.lower().startswith(("http://", "https://")):
+                return value
+
+        for column, raw_value in row_values.items():
+            value = str(raw_value).strip()
+            normalized = "".join(char.lower() for char in str(column) if char.isalnum())
+            if not value.lower().startswith(("http://", "https://")):
+                continue
+            if ("이미지" in normalized or "image" in normalized or "img" in normalized) and (
+                "url" in normalized or "링크" in normalized or "link" in normalized
+            ):
+                return value
+        return ""
 
     def _on_schedule_setting_changed(self, *_args: object) -> None:
         if self._schedule_refresh_job is not None:
@@ -653,6 +749,14 @@ class KakaoSenderGUI:
             messagebox.showerror("입력 오류", "시작 행 번호가 데이터 범위를 벗어났습니다.")
             return
 
+        if self.image_prepare_thread and self.image_prepare_thread.is_alive():
+            messagebox.showwarning(
+                "이미지 준비 중",
+                "이미지 파일을 다운로드해 카카오톡 첨부 준비 중입니다.\n"
+                "상단 상태가 '이미지 준비 완료'로 바뀐 뒤 시작해 주세요.",
+            )
+            return
+
         self._set_running_state(True)
         self.status_var.set("발송 준비 중...")
 
@@ -739,7 +843,8 @@ class KakaoSenderGUI:
 
         def _apply() -> None:
             if str(index) in self.tree.get_children():
-                values = [str(self.dataframe.iloc[index][column]) for column in self.dataframe.columns]
+                columns = [column for column in self.dataframe.columns if not str(column).startswith("_")]
+                values = [str(self.dataframe.iloc[index][column]) for column in columns]
                 self.tree.item(str(index), values=values)
             else:
                 self._populate_tree()
